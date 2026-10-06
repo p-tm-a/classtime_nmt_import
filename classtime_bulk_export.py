@@ -30,6 +30,7 @@ import asyncio
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import unquote
 from playwright.async_api import async_playwright
@@ -51,7 +52,52 @@ SESSIONS_FILE = Path(__file__).parent / "sessions.json"
 # Скільки вкладок можуть вантажитись одночасно
 MAX_CONCURRENT_TABS = 4
 
+# Якщо Chrome помирає ПОСЕРЕД роботи (закрився/впав цілком) — скільки разів
+# скрипт сам його перезапускає й дозавантажує лише ті сесії, що не встигли.
+# Повторні спроби всередині мертвого браузера марні, тому перезапуск — окремий рівень.
+MAX_BROWSER_RESTARTS = 2
+RESTART_DELAY_SECONDS = 5
+
+# Який браузер і в якому режимі запускати (винесено, щоб можна було
+# перевіряти логіку на іншому браузері без правки самого коду).
+BROWSER_CHANNEL = "chrome"
+HEADLESS = False
+
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ==================== ЗАХИСТ ВІД "ВІДНОВИТИ СТОРІНКИ?" ПІСЛЯ КРАШУ ====================
+
+def clear_crash_flag(user_data_dir: str, profile_directory: str) -> None:
+    """
+    Коли Chrome закривається НЕправильно (крашиться, а не звичайне
+    закриття), він пише в свій власний файл профілю "Preferences" позначку
+    про аварійне завершення. Наступного разу Chrome сам показує спливаюче
+    вікно "Відновити сторінки?" — і саме ВОНО блокує Playwright, бо скрипт
+    очікує звичайну чисту сторінку, а отримує натомість це системне вікно.
+
+    Ручний обхідний шлях (відновити вкладки → закрити нормально → знову
+    запустити скрипт) якраз вручну скидає цю саму позначку. Робимо те
+    саме автоматично, перед КОЖНИМ запуском — редагуємо сам файл
+    Preferences напряму, до того, як Playwright відкриє Chrome.
+
+    Якщо файл не знайдено (перший запуск узагалі) чи не вдалось
+    прочитати/записати — не критично, просто пропускаємо: це лише
+    профілактика, а не обов'язкова умова роботи скрипта.
+    """
+    prefs_path = Path(user_data_dir) / profile_directory / "Preferences"
+    if not prefs_path.exists():
+        return
+    try:
+        with open(prefs_path, "r", encoding="utf-8") as f:
+            prefs = json.load(f)
+        profile_section = prefs.setdefault("profile", {})
+        profile_section["exit_type"] = "Normal"
+        profile_section["exited_cleanly"] = True
+        with open(prefs_path, "w", encoding="utf-8") as f:
+            json.dump(prefs, f)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"(не вдалось зняти позначку аварійного завершення — не критично: {e})")
 
 
 # ==================== РЕЄСТР СЕСІЙ ====================
@@ -182,6 +228,31 @@ def resolve_request(raw_input: str, sessions: dict):
 MAX_ATTEMPTS_PER_SESSION = 2
 RETRY_DELAY_SECONDS = 3
 
+# Фрагменти тексту помилок Playwright, що означають "помер сам браузер",
+# а не "не вдалась ця конкретна сесія". Порівнюємо без урахування регістру.
+_BROWSER_DEAD_MARKERS = (
+    "has been closed",              # "Target page, context or browser has been closed"
+    "target closed",
+    "browser has disconnected",
+    "connection closed",
+    "не вдалось запустити chrome",  # наше власне повідомлення з _run_batch
+)
+
+
+def _is_browser_dead_error(err) -> bool:
+    text = str(err).lower()
+    return any(marker in text for marker in _BROWSER_DEAD_MARKERS)
+
+
+def _short_error(err) -> str:
+    """Перший змістовний рядок помилки. Playwright додає до тексту цілі
+    сторінки службових логів (усі аргументи запуску Chrome тощо) — у консолі
+    вони лише ховають суть."""
+    for line in str(err).splitlines():
+        if line.strip():
+            return line.strip()
+    return type(err).__name__ if err is not None else "невідома помилка"
+
 
 async def _export_one_attempt(context, label: str, code: str) -> dict:
     """Одна спроба експорту однієї сесії, у власній вкладці. Кидає
@@ -233,12 +304,16 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
         print(f"[{label}] ✅ збережено: {filepath.name}")
         return {"label": label, "code": code, "status": "ok", "file": filepath.name}
     finally:
-        await page.close()
+        try:
+            await page.close()
+        except Exception:
+            pass  # вкладка/браузер могли вже померти — не затираємо цим справжню помилку
 
 
 async def export_one_session(context, label: str, code: str, semaphore: asyncio.Semaphore) -> dict:
     async with semaphore:
         last_error = None
+        browser_died = False
         for attempt in range(1, MAX_ATTEMPTS_PER_SESSION + 1):
             try:
                 if attempt > 1:
@@ -247,13 +322,70 @@ async def export_one_session(context, label: str, code: str, semaphore: asyncio.
                 return await _export_one_attempt(context, label, code)
             except Exception as e:
                 last_error = e
-                print(f"[{label}] спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} невдала: {e}")
+                print(f"[{label}] спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} невдала: {_short_error(e)}")
+                if _is_browser_dead_error(e):
+                    # Браузер помер цілком — нова вкладка в ньому неможлива,
+                    # тож друга спроба тут марна. Передаємо нагору: run()
+                    # перезапустить Chrome і дозавантажить цю сесію.
+                    browser_died = True
+                    break
 
-        print(f"[{label}] ❌ усі {MAX_ATTEMPTS_PER_SESSION} спроби(а) невдалі")
-        return {"label": label, "code": code, "status": "error", "reason": str(last_error)}
+        if browser_died:
+            print(f"[{label}] ⚠ Chrome закрився — сесія чекає перезапуску браузера")
+        else:
+            print(f"[{label}] ❌ усі {MAX_ATTEMPTS_PER_SESSION} спроби(а) невдалі")
+        return {"label": label, "code": code, "status": "error", "reason": _short_error(last_error)}
 
 
 # ==================== ГОЛОВНИЙ ЗАПУСК ====================
+
+async def _run_batch(p, batch: list) -> list:
+    """Один запуск Chrome: відкриває браузер, вантажить сесії з batch, гарантовано
+    закриває браузер. Повертає список результатів (по одному на сесію).
+    Якщо сам Chrome не запустився — повертає помилку для кожної сесії пакета
+    (з міткою, яку run() розпізнає як "браузер не працює", щоб спробувати ще раз)."""
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_TABS)
+
+    clear_crash_flag(USER_DATA_DIR, PROFILE_DIRECTORY)
+
+    try:
+        context = await p.chromium.launch_persistent_context(
+            USER_DATA_DIR,
+            headless=HEADLESS,
+            channel=BROWSER_CHANNEL,
+            args=[
+                f"--profile-directory={PROFILE_DIRECTORY}",
+                "--disable-session-crashed-bubble",  # ховає спливайку "Відновити сторінки?", якщо позначку краху не встигли зняти
+            ],
+        )
+    except Exception as e:
+        reason = f"не вдалось запустити Chrome: {_short_error(e)}"
+        print(f"⚠ {reason}")
+        return [{"label": l, "code": c, "status": "error", "reason": reason} for l, c in batch]
+
+    started = time.monotonic()
+    closing = {"by_us": False}
+
+    def on_context_close(*_):
+        # Спрацьовує і при нашому власному закритті — його ігноруємо; цікавить
+        # лише НЕсподіване, разом із часом, який Chrome встиг пропрацювати:
+        # саме ця цифра допоможе зрозуміти, помирає він одразу після старту чи
+        # згодом, під навантаженням.
+        if not closing["by_us"]:
+            print(f"⚠ Chrome неочікувано закрився через {time.monotonic() - started:.0f} с після запуску")
+
+    context.on("close", on_context_close)
+
+    try:
+        tasks = [export_one_session(context, label, code, semaphore) for label, code in batch]
+        return await asyncio.gather(*tasks)
+    finally:
+        closing["by_us"] = True
+        try:
+            await context.close()
+        except Exception:
+            pass  # браузер міг уже померти — закривати нічого
+
 
 async def run(raw_input: str):
     sessions = load_sessions()
@@ -270,22 +402,29 @@ async def run(raw_input: str):
         print(f"  {label} → {code}")
     print()
 
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT_TABS)
+    results_by_label = {}
+    pending = list(resolved)
 
     async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            USER_DATA_DIR,
-            headless=False,
-            channel="chrome",
-            args=[f"--profile-directory={PROFILE_DIRECTORY}"],
-        )
-        try:
-            tasks = [export_one_session(context, label, code, semaphore) for label, code in resolved]
-            results = await asyncio.gather(*tasks)
-        finally:
-            # Контекст закривається один раз, коли ВСІ вкладки (успішні
-            # чи ні) уже завершились і самі себе закрили.
-            await context.close()
+        for launch_no in range(1 + MAX_BROWSER_RESTARTS):
+            if launch_no > 0:
+                names = ", ".join(l for l, _ in pending)
+                print(f"\n↻ Перезапускаю Chrome ({launch_no}/{MAX_BROWSER_RESTARTS}) — дозавантажую лише невдалі: {names}")
+                await asyncio.sleep(RESTART_DELAY_SECONDS)
+
+            batch_results = await _run_batch(p, pending)
+            for r in batch_results:
+                results_by_label[r["label"]] = r
+
+            # Перезапускаємо Chrome ЛИШЕ заради тих сесій, що впали через
+            # смерть самого браузера. Звичайна невдача сесії (не перехопилось
+            # посилання тощо) вже отримала свої ретраї, перезапуск їй не допоможе.
+            pending = [(r["label"], r["code"]) for r in batch_results
+                       if r["status"] == "error" and _is_browser_dead_error(r["reason"])]
+            if not pending:
+                break
+
+    results = [results_by_label[label] for label, _ in resolved]
 
     ok = [r for r in results if r["status"] == "ok"]
     failed = [r for r in results if r["status"] == "error"]
