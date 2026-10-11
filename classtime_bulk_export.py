@@ -14,7 +14,8 @@ try/except: якщо одна впала, решта спокійно дован
     "1.1"              → і ДЗ, і тест заняття 1.1 (що є в реєстрі)
     "1.1d"             → тільки ДЗ заняття 1.1
     "1.1t"             → тільки тест заняття 1.1
-    "нмт 1 2 3"        → тести НМТ №1, №2, №3
+    "нмт"              → ВСІ тести НМТ, що є в реєстрі (nmt1, nmt2, ...)
+    "нмт 1 2 3"        → тільки тести НМТ №1, №2, №3
     "nmt1 2 1.3d"      → nmt1, nmt2 (слово "нмт"/"nmt" перемикає режим для
                           наступних голих чисел, доки не зустрінеться слово
                           "модуль"), і окремо ДЗ заняття 1.3
@@ -62,6 +63,12 @@ RESTART_DELAY_SECONDS = 5
 # перевіряти логіку на іншому браузері без правки самого коду).
 BROWSER_CHANNEL = "chrome"
 HEADLESS = False
+
+# Діагностика: що відбувається, коли Chrome помирає посеред роботи. Пише
+# власний журнал Chrome у файл поруч із профілем; при несподіваній смерті
+# скрипт покаже хронологію подій і хвіст цього журналу — тоді причину видно
+# одразу в консолі, без ручного пошуку. Після з'ясування можна вимкнути.
+CHROME_DEBUG_LOG = True
 
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -137,6 +144,31 @@ def _suffix_to_type(suffix: str):
     return "invalid"
 
 
+def _all_nmt_keys(sessions: dict) -> list:
+    """Усі ключі виду nmtN з реєстру, відсортовані ЧИСЛОВО (nmt2 перед nmt10)."""
+    found = []
+    for key in sessions:
+        m = re.match(r"^nmt(\d+)$", key)
+        if m:
+            found.append((int(m.group(1)), key))
+    return [key for _, key in sorted(found)]
+
+
+def _nmt_followed_by_numbers(tokens: list, idx: int) -> bool:
+    """
+    Чи йдуть після слова "нмт" (токен idx) конкретні номери НМТ — голі числа
+    або злиті "nmt2" — раніше, ніж зустрінеться інше слово-режим чи кінець
+    запиту. Якщо ні, "нмт" означає "усі тести НМТ".
+    """
+    for t in tokens[idx + 1:]:
+        t = t.strip().lower()
+        if t in NMT_WORDS or t in MODULE_RESET_WORDS:
+            return False
+        if BARE_NUM_RE.match(t) or NMT_INLINE_RE.match(t):
+            return True
+    return False
+
+
 def resolve_request(raw_input: str, sessions: dict):
     """
     Розбирає рядок запиту в список конкретних сесій до завантаження.
@@ -162,13 +194,21 @@ def resolve_request(raw_input: str, sessions: dict):
             resolved.append((label, code))
         return True
 
-    for raw in tokens:
+    for idx, raw in enumerate(tokens):
         tok = raw.strip().lower()
         if not tok:
             continue
 
         if tok in NMT_WORDS:
             mode = "nmt"
+            # "нмт" без номерів після нього = усі тести НМТ з реєстру.
+            # "нмт 1 2" лишається як було: лише №1 і №2.
+            if not _nmt_followed_by_numbers(tokens, idx):
+                all_nmt = _all_nmt_keys(sessions)
+                if not all_nmt:
+                    unmatched.append("нмт (у реєстрі немає жодного тесту НМТ)")
+                for key in all_nmt:
+                    add(key)
             continue
         if tok in MODULE_RESET_WORDS:
             mode = "module"
@@ -239,6 +279,43 @@ _BROWSER_DEAD_MARKERS = (
 )
 
 
+# Хронологія подій поточного запуску Chrome: (секунди від запуску, текст).
+# Нічого не друкується, поки все гаразд — показується лише коли Chrome помирає.
+_EVENTS: list = []
+_LAUNCH_T0 = [0.0]
+
+
+def _note(text: str) -> None:
+    _EVENTS.append((time.monotonic() - _LAUNCH_T0[0], text))
+
+
+def _chrome_log_tail(path, n: int = 10) -> list:
+    """Останні n рядків власного журналу Chrome (порожній список, якщо файлу нема)."""
+    try:
+        data = Path(path).read_bytes()[-8000:].decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return [l.strip() for l in data.splitlines() if l.strip()][-n:]
+
+
+def _print_death_report(died_at: float, log_path) -> None:
+    """Хронологія подій з міткою, КОЛИ саме закрився Chrome, + хвіст його власного
+    журналу. Друкується вже після того, як усі сесії відзвітували, щоб у хронології
+    були й кроки, які сесії встигли зробити біля самої смерті."""
+    timeline = sorted(_EVENTS + [(died_at, "✖✖✖ CHROME ЗАКРИВСЯ ✖✖✖")], key=lambda e: e[0])
+    print("  Хронологія (секунди від запуску Chrome):")
+    for t, text in timeline[-14:]:
+        print(f"    {t:5.1f} с  {text}")
+    if CHROME_DEBUG_LOG:
+        tail = _chrome_log_tail(log_path)
+        if tail:
+            print(f"  Хвіст журналу Chrome ({log_path}):")
+            for line in tail:
+                print("    " + line[:220])
+        else:
+            print(f"  (журнал Chrome порожній або недоступний: {log_path})")
+
+
 def _is_browser_dead_error(err) -> bool:
     text = str(err).lower()
     return any(marker in text for marker in _BROWSER_DEAD_MARKERS)
@@ -261,6 +338,7 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
     page = await context.new_page()
     try:
         print(f"[{label}] відкриваю сесію {code}...")
+        _note(f"[{label}] відкриваю сесію")
         await page.goto(f"https://www.classtime.com/sessions/{code}")
 
         export_url_holder = {}
@@ -297,13 +375,16 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
             raise RuntimeError("не перехоплено посилання на експорт exportSession")
 
         file_url = export_url_holder["url"]
+        _note(f"[{label}] посилання на файл отримано")
         dl_response = await page.request.get(file_url)
         filename = unquote(file_url.split("/")[-1])
         filepath = DOWNLOAD_DIR / filename
         filepath.write_bytes(await dl_response.body())
         print(f"[{label}] ✅ збережено: {filepath.name}")
+        _note(f"[{label}] файл збережено")
         return {"label": label, "code": code, "status": "ok", "file": filepath.name}
     finally:
+        _note(f"[{label}] закриваю вкладку")
         try:
             await page.close()
         except Exception:
@@ -348,15 +429,29 @@ async def _run_batch(p, batch: list) -> list:
 
     clear_crash_flag(USER_DATA_DIR, PROFILE_DIRECTORY)
 
+    launch_args = [
+        f"--profile-directory={PROFILE_DIRECTORY}",
+        "--disable-session-crashed-bubble",  # ховає спливайку "Відновити сторінки?", якщо позначку краху не встигли зняти
+    ]
+    log_path = Path(USER_DATA_DIR) / "chrome_debug.log"
+    if CHROME_DEBUG_LOG:
+        try:
+            log_path.unlink()  # свіжий журнал на кожен запуск — хвіст завжди стосується саме цього запуску
+        except OSError:
+            pass
+        launch_args += ["--enable-logging", f"--log-file={log_path}", "--log-level=0"]
+
     try:
         context = await p.chromium.launch_persistent_context(
             USER_DATA_DIR,
             headless=HEADLESS,
             channel=BROWSER_CHANNEL,
-            args=[
-                f"--profile-directory={PROFILE_DIRECTORY}",
-                "--disable-session-crashed-bubble",  # ховає спливайку "Відновити сторінки?", якщо позначку краху не встигли зняти
-            ],
+            # Власні завантаження Chrome заборонені: скрипт їх ніде не використовує
+            # (файл береться окремим запитом нижче). А клік "Excel" у Classtime,
+            # імовірно, сам ініціює завантаження в браузері — воно збігалось у часі
+            # зі смертю Chrome, тож краще, щоб його взагалі не було.
+            accept_downloads=False,
+            args=launch_args,
         )
     except Exception as e:
         reason = f"не вдалось запустити Chrome: {_short_error(e)}"
@@ -364,15 +459,19 @@ async def _run_batch(p, batch: list) -> list:
         return [{"label": l, "code": c, "status": "error", "reason": reason} for l, c in batch]
 
     started = time.monotonic()
+    _LAUNCH_T0[0] = started
+    _EVENTS.clear()
     closing = {"by_us": False}
+    died = {"at": None}
 
     def on_context_close(*_):
         # Спрацьовує і при нашому власному закритті — його ігноруємо; цікавить
-        # лише НЕсподіване, разом із часом, який Chrome встиг пропрацювати:
-        # саме ця цифра допоможе зрозуміти, помирає він одразу після старту чи
-        # згодом, під навантаженням.
-        if not closing["by_us"]:
-            print(f"⚠ Chrome неочікувано закрився через {time.monotonic() - started:.0f} с після запуску")
+        # лише НЕсподіване. Подробиці (хронологію, журнал Chrome) друкуємо
+        # пізніше, у finally нижче, коли сесії вже відзвітували про невдачі.
+        if closing["by_us"]:
+            return
+        died["at"] = time.monotonic() - started
+        print(f"⚠ Chrome неочікувано закрився через {died['at']:.0f} с після запуску")
 
     context.on("close", on_context_close)
 
@@ -381,6 +480,8 @@ async def _run_batch(p, batch: list) -> list:
         return await asyncio.gather(*tasks)
     finally:
         closing["by_us"] = True
+        if died["at"] is not None:
+            _print_death_report(died["at"], log_path)
         try:
             await context.close()
         except Exception:
