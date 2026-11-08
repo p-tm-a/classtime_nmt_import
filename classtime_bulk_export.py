@@ -25,6 +25,17 @@ try/except: якщо одна впала, решта спокійно дован
 (щоб не було сюрпризів з кодуванням), формат "{модуль}.{заняття}d" / "...t",
 плюс "pretest", "nmt1", "nmt2" тощо. Слова в запиті можна вводити як
 кирилицею, так і латиницею — це лише зручність вводу, на сам файл не впливає.
+
+Захисти від випадків, що вже траплялись:
+  • Classtime у відповідях exportSession може віддати посилання на ЧУЖУ
+    сесію (ту, яку саме експортує сусідня вкладка). Беремо лише посилання,
+    в імені файлу якого є код саме цієї сесії; чужі ігноруємо й повідомляємо.
+  • Назви сесій можуть містити символи, заборонені Windows у назвах файлів
+    (напр. двокрапка). Такі символи замінюються на "_" — імпорту це не
+    заважає, бо тип сесії він визначає за назвою всередині файлу.
+  • Закриття окремої вкладки ≠ смерть Chrome. Якщо закрилась лише вкладка,
+    а браузер живий — звичайна повторна спроба в новій вкладці; перезапуск
+    Chrome — лише коли помер сам браузер.
 """
 
 import asyncio
@@ -64,11 +75,16 @@ RESTART_DELAY_SECONDS = 5
 BROWSER_CHANNEL = "chrome"
 HEADLESS = False
 
-# Діагностика: що відбувається, коли Chrome помирає посеред роботи. Пише
-# власний журнал Chrome у файл поруч із профілем; при несподіваній смерті
-# скрипт покаже хронологію подій і хвіст цього журналу — тоді причину видно
-# одразу в консолі, без ручного пошуку. Після з'ясування можна вимкнути.
+# Діагностика: що відбувається, коли Chrome помирає посеред роботи або
+# закриваються окремі вкладки. Пише власний журнал Chrome у файл поруч із
+# профілем; при несподіваній смерті браузера чи закритті вкладки скрипт
+# покаже хронологію подій — тоді причину видно одразу в консолі.
+# Після з'ясування можна вимкнути.
 CHROME_DEBUG_LOG = True
+
+# Скільки секунд після кліку "Excel" чекати посилання саме на цю сесію.
+# Чужі посилання можуть прилітати першими, тож запас трохи більший, ніж був.
+EXPORT_LINK_WAIT_SECONDS = 15
 
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -259,34 +275,85 @@ def resolve_request(raw_input: str, sessions: dict):
     return resolved, unmatched
 
 
+# ==================== ПОСИЛАННЯ НА ЕКСПОРТ І НАЗВА ФАЙЛУ ====================
+
+_EXPORT_URL_RE = re.compile(rb"https://export\.classtime\.com/[^\x00-\x1f\"]+")
+# Ім'я файлу експорту Classtime: "2026-09-04-I2YPA7-Тест_1_1__....xlsx"
+_FILE_CODE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-([A-Za-z0-9]+)-")
+# Символи, заборонені Windows у назвах файлів (+ керівні символи)
+_WIN_FORBIDDEN_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _pick_export_url(body: bytes, code: str):
+    """
+    Шукає у тілі відповіді exportSession посилання на файл САМЕ цієї сесії.
+
+    Повертає (own_url, foreign_codes):
+      own_url       — посилання, в імені файлу якого є "-{code}-", або None
+      foreign_codes — множина кодів інших сесій, чиї посилання теж трапились
+                      (для діагностики: так раніше вкладка тесту 1.2 зберегла
+                      файл тесту 1.1 з сусідньої вкладки)
+    """
+    own = None
+    foreign = set()
+    needle = f"-{code.upper()}-"
+    for m in _EXPORT_URL_RE.finditer(body):
+        url = m.group(0).decode("utf-8", errors="replace")
+        name = unquote(url.split("/")[-1])
+        if needle in name.upper():
+            if own is None:
+                own = url
+        else:
+            fm = _FILE_CODE_RE.match(name)
+            foreign.add(fm.group(1) if fm else name[:40])
+    return own, foreign
+
+
+def _safe_filename(name: str) -> str:
+    """Замінює символи, які Windows не дозволяє в назвах файлів, на "_".
+    Windows також не любить пробіли й крапки в кінці назви — прибираємо."""
+    cleaned = _WIN_FORBIDDEN_RE.sub("_", name).rstrip(" .")
+    return cleaned or "classtime_export.xlsx"
+
+
 # ==================== ЕКСПОРТ ОДНІЄЇ СЕСІЇ (одна вкладка) ====================
 
 # Скільки разів пробувати одну сесію, перш ніж здатись. 2 = одна спроба
-# + один повтор при збої (нестабільне з'єднання, таймаут тощо). Кожна
-# спроба — своя, СВІЖА вкладка (стара сторінка могла зависнути в
+# + один повтор при збої (нестабільне з'єднання, таймаут, закрита вкладка).
+# Кожна спроба — своя, СВІЖА вкладка (стара сторінка могла зависнути в
 # невизначеному стані після невдачі, тому не перевикористовуємо її).
 MAX_ATTEMPTS_PER_SESSION = 2
 RETRY_DELAY_SECONDS = 3
 
-# Фрагменти тексту помилок Playwright, що означають "помер сам браузер",
-# а не "не вдалась ця конкретна сесія". Порівнюємо без урахування регістру.
-_BROWSER_DEAD_MARKERS = (
+# Фрагменти тексту помилок Playwright, що означають "щось закрилось" —
+# вкладка АБО весь браузер. Що саме, вирішує не текст помилки (він однаковий),
+# а подія закриття всього браузера (_STATE["browser_dead"]).
+_CLOSED_MARKERS = (
     "has been closed",              # "Target page, context or browser has been closed"
     "target closed",
     "browser has disconnected",
     "connection closed",
-    "не вдалось запустити chrome",  # наше власне повідомлення з _run_batch
 )
 
+# Стан поточного запуску Chrome (скидається на початку кожного запуску).
+_STATE = {
+    "browser_dead": False,    # Chrome помер цілком (несподівано, не нами)
+    "closing_by_us": False,   # скрипт сам закриває браузер наприкінці
+    "tab_close_times": [],    # моменти, коли вкладку закрив НЕ скрипт
+}
 
 # Хронологія подій поточного запуску Chrome: (секунди від запуску, текст).
-# Нічого не друкується, поки все гаразд — показується лише коли Chrome помирає.
+# Друкується лише коли щось закрилось несподівано.
 _EVENTS: list = []
 _LAUNCH_T0 = [0.0]
 
 
+def _now() -> float:
+    return time.monotonic() - _LAUNCH_T0[0]
+
+
 def _note(text: str) -> None:
-    _EVENTS.append((time.monotonic() - _LAUNCH_T0[0], text))
+    _EVENTS.append((_now(), text))
 
 
 def _chrome_log_tail(path, n: int = 10) -> list:
@@ -298,14 +365,22 @@ def _chrome_log_tail(path, n: int = 10) -> list:
     return [l.strip() for l in data.splitlines() if l.strip()][-n:]
 
 
-def _print_death_report(died_at: float, log_path) -> None:
-    """Хронологія подій з міткою, КОЛИ саме закрився Chrome, + хвіст його власного
-    журналу. Друкується вже після того, як усі сесії відзвітували, щоб у хронології
-    були й кроки, які сесії встигли зробити біля самої смерті."""
-    timeline = sorted(_EVENTS + [(died_at, "✖✖✖ CHROME ЗАКРИВСЯ ✖✖✖")], key=lambda e: e[0])
+def _print_timeline(focus_times: list, extra_events: list, window: float = 8.0) -> None:
+    """Події в межах ±window секунд від кожного цікавого моменту (смерть браузера,
+    закриття вкладки) — щоб у хронології було видно, що відбувалось саме поруч."""
+    timeline = sorted(_EVENTS + extra_events, key=lambda e: e[0])
+    shown = [(t, text) for t, text in timeline
+             if any(abs(t - c) <= window for c in focus_times)]
     print("  Хронологія (секунди від запуску Chrome):")
-    for t, text in timeline[-14:]:
+    for t, text in shown[-24:]:
         print(f"    {t:5.1f} с  {text}")
+
+
+def _print_death_report(died_at: float, log_path) -> None:
+    """Хронологія з міткою, КОЛИ саме закрився Chrome, + хвіст його власного журналу.
+    Друкується вже після того, як усі сесії відзвітували, щоб у хронології були
+    й кроки, які сесії встигли зробити біля самої смерті."""
+    _print_timeline([died_at], [(died_at, "✖✖✖ CHROME ЗАКРИВСЯ ✖✖✖")])
     if CHROME_DEBUG_LOG:
         tail = _chrome_log_tail(log_path)
         if tail:
@@ -316,9 +391,18 @@ def _print_death_report(died_at: float, log_path) -> None:
             print(f"  (журнал Chrome порожній або недоступний: {log_path})")
 
 
-def _is_browser_dead_error(err) -> bool:
+def _print_tab_close_report(log_path) -> None:
+    times = _STATE["tab_close_times"]
+    print(f"\n⚠ За цей запуск Chrome вкладки закривались НЕ скриптом: {len(times)} раз(и). "
+          f"Браузер при цьому працював.")
+    _print_timeline(times, [])
+    if CHROME_DEBUG_LOG:
+        print(f"  Повний журнал Chrome за цей запуск: {log_path}")
+
+
+def _is_closed_error(err) -> bool:
     text = str(err).lower()
-    return any(marker in text for marker in _BROWSER_DEAD_MARKERS)
+    return any(marker in text for marker in _CLOSED_MARKERS)
 
 
 def _short_error(err) -> str:
@@ -336,22 +420,43 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
     виняток при будь-якому збої (мережа, таймаут, не перехоплено
     посилання) — ретраї обробляються в export_one_session вище по стеку."""
     page = await context.new_page()
+    closed_by_us = {"v": False}
+
+    def on_page_close(*_):
+        if closed_by_us["v"] or _STATE["closing_by_us"]:
+            return
+        _STATE["tab_close_times"].append(_now())
+        _note(f"[{label}] ✖ вкладку закрито НЕ скриптом")
+
+    def on_popup(popup):
+        _note(f"[{label}] сторінка відкрила нову вкладку: {popup.url}")
+        print(f"[{label}] (сторінка Classtime відкрила нову вкладку: {popup.url})")
+
+    page.on("close", on_page_close)
+    page.on("popup", on_popup)
+
     try:
         print(f"[{label}] відкриваю сесію {code}...")
         _note(f"[{label}] відкриваю сесію")
         await page.goto(f"https://www.classtime.com/sessions/{code}")
 
         export_url_holder = {}
+        seen_foreign = set()
 
         async def handle_response(resp):
-            if "exportSession" in resp.url:
-                try:
-                    body = await resp.body()
-                    match = re.search(rb"https://export\.classtime\.com/[^\x00-\x1f\"]+", body)
-                    if match:
-                        export_url_holder["url"] = match.group(0).decode("utf-8")
-                except Exception:
-                    pass  # тіло могло вже звільнитись — не критично, спробуємо ще раз на наступній відповіді
+            if "exportSession" not in resp.url or "url" in export_url_holder:
+                return
+            try:
+                body = await resp.body()
+            except Exception:
+                return  # тіло могло вже звільнитись — не критично, чекаємо наступну відповідь
+            own_url, foreign = _pick_export_url(body, code)
+            for fc in sorted(foreign - seen_foreign):
+                seen_foreign.add(fc)
+                print(f"[{label}] ↷ проігноровано посилання на чужу сесію ({fc})")
+                _note(f"[{label}] проігноровано чуже посилання ({fc})")
+            if own_url:
+                export_url_holder["url"] = own_url
 
         page.on("response", handle_response)
 
@@ -362,28 +467,33 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
         await actions_button.wait_for(state="visible", timeout=60000)
         await actions_button.click()
         await page.get_by_text("Excel", exact=True).click()
+        _note(f"[{label}] клік Excel")
 
-        for _ in range(20):
+        for _ in range(EXPORT_LINK_WAIT_SECONDS * 2):
             if "url" in export_url_holder:
                 break
             await asyncio.sleep(0.5)
 
         if "url" not in export_url_holder:
-            # М'яка відмова перетворюємо на виняток, щоб її так само
+            # М'яку відмову перетворюємо на виняток, щоб її так само
             # підхопив ретрай-цикл — не перехопити посилання це майже
             # завжди тимчасова примха мережі/таймінгу, а не постійна проблема.
-            raise RuntimeError("не перехоплено посилання на експорт exportSession")
+            extra = f" (траплялись лише чужі: {', '.join(sorted(seen_foreign))})" if seen_foreign else ""
+            raise RuntimeError(f"не перехоплено посилання на експорт саме цієї сесії{extra}")
 
         file_url = export_url_holder["url"]
         _note(f"[{label}] посилання на файл отримано")
         dl_response = await page.request.get(file_url)
-        filename = unquote(file_url.split("/")[-1])
+        if not dl_response.ok:
+            raise RuntimeError(f"сервер віддав статус {dl_response.status} на запит файлу")
+        filename = _safe_filename(unquote(file_url.split("/")[-1]))
         filepath = DOWNLOAD_DIR / filename
         filepath.write_bytes(await dl_response.body())
         print(f"[{label}] ✅ збережено: {filepath.name}")
         _note(f"[{label}] файл збережено")
         return {"label": label, "code": code, "status": "ok", "file": filepath.name}
     finally:
+        closed_by_us["v"] = True
         _note(f"[{label}] закриваю вкладку")
         try:
             await page.close()
@@ -393,29 +503,40 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
 
 async def export_one_session(context, label: str, code: str, semaphore: asyncio.Semaphore) -> dict:
     async with semaphore:
+        if _STATE["browser_dead"]:
+            # Сесія дочекалась черги вже після смерті браузера — навіть не пробуємо.
+            return {"label": label, "code": code, "status": "error",
+                    "reason": "Chrome закрився ще до початку цієї сесії", "browser_died": True}
+
         last_error = None
-        browser_died = False
         for attempt in range(1, MAX_ATTEMPTS_PER_SESSION + 1):
+            if attempt > 1:
+                if _STATE["browser_dead"]:
+                    break
+                print(f"[{label}] повторна спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} (пауза {RETRY_DELAY_SECONDS}с)...")
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
             try:
-                if attempt > 1:
-                    print(f"[{label}] повторна спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} (пауза {RETRY_DELAY_SECONDS}с)...")
-                    await asyncio.sleep(RETRY_DELAY_SECONDS)
                 return await _export_one_attempt(context, label, code)
             except Exception as e:
                 last_error = e
                 print(f"[{label}] спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} невдала: {_short_error(e)}")
-                if _is_browser_dead_error(e):
-                    # Браузер помер цілком — нова вкладка в ньому неможлива,
-                    # тож друга спроба тут марна. Передаємо нагору: run()
-                    # перезапустить Chrome і дозавантажить цю сесію.
-                    browser_died = True
-                    break
+                if _is_closed_error(e):
+                    # Текст помилки однаковий і для закритої вкладки, і для мертвого
+                    # браузера. Даємо події закриття браузера секунду долетіти й
+                    # лише тоді вирішуємо, що саме сталось.
+                    await asyncio.sleep(1.0)
+                    if _STATE["browser_dead"]:
+                        break
+                    if attempt < MAX_ATTEMPTS_PER_SESSION:
+                        print(f"[{label}] ↻ закрилась лише вкладка, Chrome працює — пробую в новій вкладці")
 
+        browser_died = _STATE["browser_dead"]
         if browser_died:
             print(f"[{label}] ⚠ Chrome закрився — сесія чекає перезапуску браузера")
         else:
             print(f"[{label}] ❌ усі {MAX_ATTEMPTS_PER_SESSION} спроби(а) невдалі")
-        return {"label": label, "code": code, "status": "error", "reason": _short_error(last_error)}
+        return {"label": label, "code": code, "status": "error",
+                "reason": _short_error(last_error), "browser_died": browser_died}
 
 
 # ==================== ГОЛОВНИЙ ЗАПУСК ====================
@@ -424,7 +545,7 @@ async def _run_batch(p, batch: list) -> list:
     """Один запуск Chrome: відкриває браузер, вантажить сесії з batch, гарантовано
     закриває браузер. Повертає список результатів (по одному на сесію).
     Якщо сам Chrome не запустився — повертає помилку для кожної сесії пакета
-    (з міткою, яку run() розпізнає як "браузер не працює", щоб спробувати ще раз)."""
+    з позначкою browser_died, щоб run() спробував запустити його ще раз."""
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_TABS)
 
     clear_crash_flag(USER_DATA_DIR, PROFILE_DIRECTORY)
@@ -456,21 +577,25 @@ async def _run_batch(p, batch: list) -> list:
     except Exception as e:
         reason = f"не вдалось запустити Chrome: {_short_error(e)}"
         print(f"⚠ {reason}")
-        return [{"label": l, "code": c, "status": "error", "reason": reason} for l, c in batch]
+        return [{"label": l, "code": c, "status": "error", "reason": reason, "browser_died": True}
+                for l, c in batch]
 
     started = time.monotonic()
     _LAUNCH_T0[0] = started
     _EVENTS.clear()
-    closing = {"by_us": False}
+    _STATE["browser_dead"] = False
+    _STATE["closing_by_us"] = False
+    _STATE["tab_close_times"] = []
     died = {"at": None}
 
     def on_context_close(*_):
         # Спрацьовує і при нашому власному закритті — його ігноруємо; цікавить
         # лише НЕсподіване. Подробиці (хронологію, журнал Chrome) друкуємо
         # пізніше, у finally нижче, коли сесії вже відзвітували про невдачі.
-        if closing["by_us"]:
+        if _STATE["closing_by_us"]:
             return
-        died["at"] = time.monotonic() - started
+        _STATE["browser_dead"] = True
+        died["at"] = _now()
         print(f"⚠ Chrome неочікувано закрився через {died['at']:.0f} с після запуску")
 
     context.on("close", on_context_close)
@@ -479,9 +604,11 @@ async def _run_batch(p, batch: list) -> list:
         tasks = [export_one_session(context, label, code, semaphore) for label, code in batch]
         return await asyncio.gather(*tasks)
     finally:
-        closing["by_us"] = True
+        _STATE["closing_by_us"] = True
         if died["at"] is not None:
             _print_death_report(died["at"], log_path)
+        elif _STATE["tab_close_times"]:
+            _print_tab_close_report(log_path)
         try:
             await context.close()
         except Exception:
@@ -519,9 +646,10 @@ async def run(raw_input: str):
 
             # Перезапускаємо Chrome ЛИШЕ заради тих сесій, що впали через
             # смерть самого браузера. Звичайна невдача сесії (не перехопилось
-            # посилання тощо) вже отримала свої ретраї, перезапуск їй не допоможе.
+            # посилання, закрилась вкладка тощо) вже отримала свої ретраї,
+            # перезапуск їй не допоможе.
             pending = [(r["label"], r["code"]) for r in batch_results
-                       if r["status"] == "error" and _is_browser_dead_error(r["reason"])]
+                       if r["status"] == "error" and r.get("browser_died")]
             if not pending:
                 break
 
@@ -531,7 +659,7 @@ async def run(raw_input: str):
     failed = [r for r in results if r["status"] == "error"]
 
     print("\n" + "=" * 44)
-    print(f"Готово: {len(ok)} завантажено, {len(failed)} з помилкою.")
+    print(f"Готово: {len(ok)} завантажено, {len(failed)} з помилкою (усього в запиті: {len(resolved)}).")
     if failed:
         for r in failed:
             print(f"  ✗ {r['label']} ({r['code']}): {r['reason']}")
