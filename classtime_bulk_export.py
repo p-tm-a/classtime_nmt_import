@@ -36,6 +36,11 @@ try/except: якщо одна впала, решта спокійно дован
   • Закриття окремої вкладки ≠ смерть Chrome. Якщо закрилась лише вкладка,
     а браузер живий — звичайна повторна спроба в новій вкладці; перезапуск
     Chrome — лише коли помер сам браузер.
+  • Збої, коли вікно скрипта перекрите іншим вікном. Windows повідомляє
+    Chrome, що вікно не видно, і той перестає малювати сторінку; Playwright
+    перед кожним кліком чекає, поки сторінка "домалюється", — і не
+    дочікується. Тому за замовчуванням Chrome працює БЕЗ вікна (HEADLESS):
+    малювати нікому не заважає, а ви вільно користуєтесь комп'ютером.
 """
 
 import asyncio
@@ -73,7 +78,15 @@ RESTART_DELAY_SECONDS = 5
 # Який браузер і в якому режимі запускати (винесено, щоб можна було
 # перевіряти логіку на іншому браузері без правки самого коду).
 BROWSER_CHANNEL = "chrome"
-HEADLESS = False
+
+# True — Chrome працює без вікна, у фоні: можна перемикатись на інші вікна,
+# відкривати свій Chrome, згортати все — завантаження це не зачіпає.
+# Профіль і вхід у Classtime ті самі, що й з вікном.
+# False — з видимим вікном: лише щоб подивитись очима, що відбувається.
+# У цьому режимі не перекривайте вікно скрипта повністю.
+# Увійти в Classtime (якщо скрипт напише, що профіль вийшов з акаунта) —
+# окремою командою «login», HEADLESS для цього міняти не треба.
+HEADLESS = True
 
 # Діагностика: що відбувається, коли Chrome помирає посеред роботи або
 # закриваються окремі вкладки. Пише власний журнал Chrome у файл поруч із
@@ -400,6 +413,22 @@ def _print_tab_close_report(log_path) -> None:
         print(f"  Повний журнал Chrome за цей запуск: {log_path}")
 
 
+_LOGIN_URL_MARKERS = ("login", "signin", "sign-in", "sign_in", "accounts.google.com")
+
+LOGIN_HELP = ("схоже, профіль вийшов з акаунта Classtime: замість сесії відкрилась сторінка входу. "
+              "Запустіть скрипт командою «login», увійдіть у Classtime у вікні, що відкриється, "
+              "і закрийте його — після цього все запрацює як раніше")
+
+
+def _looks_like_login(url: str) -> bool:
+    u = (url or "").lower()
+    return any(m in u for m in _LOGIN_URL_MARKERS)
+
+
+class LoginRequired(RuntimeError):
+    """Профіль не залогінений у Classtime — повторні спроби нічого не дадуть."""
+
+
 def _is_closed_error(err) -> bool:
     text = str(err).lower()
     return any(marker in text for marker in _CLOSED_MARKERS)
@@ -464,7 +493,14 @@ async def _export_one_attempt(context, label: str, code: str) -> dict:
         # сесії тримає WebSocket/polling, мережа там не "замовкає"
         # ніколи. Чекаємо саме кнопку меню дій.
         actions_button = page.get_by_test_id("actions-buttons").get_by_role("button").filter(has_text=re.compile(r"^$"))
-        await actions_button.wait_for(state="visible", timeout=60000)
+        try:
+            await actions_button.wait_for(state="visible", timeout=60000)
+        except Exception:
+            # Без вікна сторінку входу не видно очима — кажемо про це прямо,
+            # а не загальним "таймаут".
+            if _looks_like_login(page.url):
+                raise LoginRequired(LOGIN_HELP)
+            raise
         await actions_button.click()
         await page.get_by_text("Excel", exact=True).click()
         _note(f"[{label}] клік Excel")
@@ -517,6 +553,11 @@ async def export_one_session(context, label: str, code: str, semaphore: asyncio.
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
             try:
                 return await _export_one_attempt(context, label, code)
+            except LoginRequired as e:
+                # Повтор не допоможе — без входу в Classtime жодна сесія не завантажиться.
+                print(f"[{label}] ❌ {e}")
+                return {"label": label, "code": code, "status": "error",
+                        "reason": "немає входу в Classtime", "browser_died": False, "login": True}
             except Exception as e:
                 last_error = e
                 print(f"[{label}] спроба {attempt}/{MAX_ATTEMPTS_PER_SESSION} невдала: {_short_error(e)}")
@@ -625,7 +666,9 @@ async def run(raw_input: str):
             print("⚠ Не знайдено в реєстрі:", ", ".join(f'"{u}"' for u in unmatched))
         return
 
-    print(f"\nБуде завантажено {len(resolved)} сесій(ї), не більше {MAX_CONCURRENT_TABS} одночасно:")
+    mode = "без вікна, у фоні" if HEADLESS else "з видимим вікном — не перекривайте його повністю"
+    print(f"\nРежим Chrome: {mode}.")
+    print(f"Буде завантажено {len(resolved)} сесій(ї), не більше {MAX_CONCURRENT_TABS} одночасно:")
     for label, code in resolved:
         print(f"  {label} → {code}")
     print()
@@ -663,8 +706,35 @@ async def run(raw_input: str):
     if failed:
         for r in failed:
             print(f"  ✗ {r['label']} ({r['code']}): {r['reason']}")
+        if any(r.get("login") for r in failed):
+            print(f"\n  ⚠ {LOGIN_HELP}.")
     if unmatched:
         print(f"  ⚠ Не знайдено в реєстрі: {', '.join(unmatched)}")
+
+
+# ==================== ВХІД У CLASSTIME (команда "login") ====================
+
+async def open_for_login():
+    """Відкриває Chrome з профілем скрипта у звичайному вікні на classtime.com
+    і чекає, поки людина увійде й закриє вікно. Нічого не завантажує."""
+    clear_crash_flag(USER_DATA_DIR, PROFILE_DIRECTORY)
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            USER_DATA_DIR,
+            headless=False,
+            channel=BROWSER_CHANNEL,
+            args=[f"--profile-directory={PROFILE_DIRECTORY}", "--disable-session-crashed-bubble"],
+        )
+        closed = asyncio.Event()
+        context.on("close", lambda *_: closed.set())
+        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            await page.goto("https://www.classtime.com/")
+        except Exception:
+            pass  # вікно могли закрити одразу — не страшно
+        print("Увійдіть у Classtime у вікні, що відкрилось, і просто закрийте це вікно.")
+        await closed.wait()
+    print("Готово. Тепер можна запускати завантаження як звичайно.")
 
 
 # ==================== СПИСОК РЕЄСТРУ (команда "list") ====================
@@ -727,10 +797,15 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         query = " ".join(sys.argv[1:])
     else:
-        query = input('Які сесії завантажити? (напр. "1 2 нмт 1 2 1.3d", або "list" — побачити реєстр): ')
+        query = input('Які сесії завантажити? (напр. "1 2 нмт 1 2 1.3d"; "list" — побачити реєстр; '
+                      '"login" — увійти в Classtime): ')
 
     if query.strip().lower() == "list":
         print_session_list(load_sessions())
+        sys.exit(0)
+
+    if query.strip().lower() in ("login", "логін", "вхід"):
+        asyncio.run(open_for_login())
         sys.exit(0)
 
     asyncio.run(run(query))
